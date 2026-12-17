@@ -1,0 +1,868 @@
+// VoxFlow · AI 本地模型 (无杂音版) + 微软 Neural · 全文加载完成后统一播放
+
+const PRESETS = {
+  story: `The morning rain tapped softly against the café window as Elena opened her notebook. Across the street, commuters hurried beneath dark umbrellas, yet inside, time seemed to slow down.
+
+She took a sip of warm espresso and wrote down a single question: What would today look like if I focused on just one meaningful thing? Sometimes, clarity doesn't come from doing more—it comes from pausing long enough to hear yourself think.`,
+  tech: `Artificial intelligence is shifting from a tool we occasionally consult into a quiet collaborator woven into everyday workflows. Instead of replacing human judgment, the best systems amplify curiosity and remove tedious friction.
+
+When software adapts to natural language and human pacing, technology finally begins to feel effortless. The real breakthrough isn't raw speed; it's thoughtful design that respects our attention.`,
+  speech: `Good afternoon, everyone. Have you ever noticed how the moments that change our lives rarely arrive with a loud announcement? More often, they begin with a small, uncomfortable decision to try something before we feel completely ready.
+
+Confidence is not the prerequisite for action. In fact, it's the other way around: action is what quietly builds confidence, one imperfect step at a time.`,
+  business: `Hi Sarah,
+
+Thank you for sending over the updated project timeline. I've reviewed the milestones with the engineering team, and everything looks well aligned for next Tuesday's launch.
+
+Could we schedule a brief fifteen-minute sync tomorrow morning to finalize the release checklist? Please let me know what time works best for you.
+
+Best regards,
+Alex`,
+};
+
+const KOKORO_VOICES = [
+  { id: 'af_heart', lang: 'en-US', label: 'Heart (美音女声) · 顶级自然度 · 温暖生动' },
+  { id: 'af_bella', lang: 'en-US', label: 'Bella (美音女声) · 柔和甜美 · 适合故事/播客' },
+  { id: 'af_sarah', lang: 'en-US', label: 'Sarah (美音女声) · 知性清晰 · 资讯/学习' },
+  { id: 'af_nicole', lang: 'en-US', label: 'Nicole (美音女声) · 轻柔沉浸 · 助眠/旁白' },
+  { id: 'am_adam', lang: 'en-US', label: 'Adam (美音男声) · 磁性深沉 · 纪录片/叙事' },
+  { id: 'am_michael', lang: 'en-US', label: 'Michael (美音男声) · 沉稳亲和 · 商务/演讲' },
+  { id: 'bf_emma', lang: 'en-GB', label: 'Emma (英音女声) · 优雅纯正英伦腔' },
+  { id: 'bm_george', lang: 'en-GB', label: 'George (英音男声) · 绅士英伦腔' },
+];
+
+const NEURAL_VOICES = [
+  { id: 'en-US-EmmaMultilingualNeural', lang: 'en-US', label: 'Emma (美音女声) · 温暖自然 · 推荐叙事/播客' },
+  { id: 'en-US-AndrewMultilingualNeural', lang: 'en-US', label: 'Andrew (美音男声) · 沉稳亲和 · 推荐深度阅读' },
+  { id: 'en-US-AvaMultilingualNeural', lang: 'en-US', label: 'Ava (美音女声) · 清亮有表现力 · 对话/演讲' },
+  { id: 'en-US-BrianMultilingualNeural', lang: 'en-US', label: 'Brian (美音男声) · 磁性温和 · 有声书/资讯' },
+  { id: 'en-US-AriaNeural', lang: 'en-US', label: 'Aria (美音女声) · 清晰标准 · 新闻/学习' },
+  { id: 'en-US-JennyNeural', lang: 'en-US', label: 'Jenny (美音女声) · 柔和日常 · 口语跟读' },
+  { id: 'en-US-GuyNeural', lang: 'en-US', label: 'Guy (美音男声) · 饱满稳重 · 商务/演讲' },
+  { id: 'en-GB-SoniaNeural', lang: 'en-GB', label: 'Sonia (英音女声) · 优雅英伦 · 文学/职场' },
+  { id: 'en-GB-RyanNeural', lang: 'en-GB', label: 'Ryan (英音男声) · 纯正英伦 · 纪录片/新闻' },
+  { id: 'en-GB-LibbyNeural', lang: 'en-GB', label: 'Libby (英音女声) · 轻快自然 · 日常对话' },
+  { id: 'en-AU-NatashaNeural', lang: 'en-AU', label: 'Natasha (澳音女声) · 阳光自然' },
+  { id: 'en-AU-WilliamNeural', lang: 'en-AU', label: 'William (澳音男声) · 沉稳清晰' },
+];
+
+const STORAGE_KEY = 'voxflow_tts_v8';
+
+const state = {
+  sentences: [],
+  currentIndex: 0,
+  isPlaying: false,
+  isPaused: false,
+  isPreloading: false,
+  mode: 'edit',
+  engine: 'kokoro', // 'kokoro' | 'neural'
+  kokoroQuality: 'fp32', // 'fp32' | 'q8'
+  kokoroModelReady: false,
+  accentFilter: 'all',
+  selectedKokoroVoice: 'af_heart',
+  selectedNeuralVoice: 'en-US-EmmaMultilingualNeural',
+  rate: 1.0,
+  pitch: 1.0,
+  pauseMs: 0,
+  loop: false,
+  theme: 'light',
+  audioCache: new Map(),
+  kokoroWorker: null,
+  batchId: 0,
+  pauseTimer: null,
+  currentAudio: null,
+  runId: 0,
+};
+
+const el = {
+  textInput: document.getElementById('textInput'),
+  tabEdit: document.getElementById('tabEdit'),
+  tabRead: document.getElementById('tabRead'),
+  editView: document.getElementById('editView'),
+  readView: document.getElementById('readView'),
+  sentencesContainer: document.getElementById('sentencesContainer'),
+  presetSelect: document.getElementById('presetSelect'),
+  fileInput: document.getElementById('fileInput'),
+  clearTextBtn: document.getElementById('clearTextBtn'),
+  wordCount: document.getElementById('wordCount'),
+  sentenceCount: document.getElementById('sentenceCount'),
+  estTime: document.getElementById('estTime'),
+  progressBar: document.getElementById('progressBar'),
+  progressLabel: document.getElementById('progressLabel'),
+  statusDot: document.getElementById('statusDot'),
+  statusText: document.getElementById('statusText'),
+  visualizer: document.getElementById('visualizer'),
+  playPauseBtn: document.getElementById('playPauseBtn'),
+  playIcon: document.getElementById('playIcon'),
+  pauseIcon: document.getElementById('pauseIcon'),
+  playBtnText: document.getElementById('playBtnText'),
+  prevBtn: document.getElementById('prevBtn'),
+  nextBtn: document.getElementById('nextBtn'),
+  stopBtn: document.getElementById('stopBtn'),
+  batchProgressBox: document.getElementById('batchProgressBox'),
+  batchProgressText: document.getElementById('batchProgressText'),
+  batchProgressPct: document.getElementById('batchProgressPct'),
+  batchProgressBar: document.getElementById('batchProgressBar'),
+  engineKokoroBtn: document.getElementById('engineKokoroBtn'),
+  engineNeuralBtn: document.getElementById('engineNeuralBtn'),
+  kokoroQualityRow: document.getElementById('kokoroQualityRow'),
+  kokoroQualitySelect: document.getElementById('kokoroQualitySelect'),
+  engineBadge: document.getElementById('engineBadge'),
+  accentFilter: document.getElementById('accentFilter'),
+  voiceSelectLabel: document.getElementById('voiceSelectLabel'),
+  voiceSelect: document.getElementById('voiceSelect'),
+  voiceHint: document.getElementById('voiceHint'),
+  previewVoiceBtn: document.getElementById('previewVoiceBtn'),
+  rateSlider: document.getElementById('rateSlider'),
+  rateValue: document.getElementById('rateValue'),
+  pitchSlider: document.getElementById('pitchSlider'),
+  pitchValue: document.getElementById('pitchValue'),
+  pauseSlider: document.getElementById('pauseSlider'),
+  pauseValue: document.getElementById('pauseValue'),
+  loopToggle: document.getElementById('loopToggle'),
+  resetProsodyBtn: document.getElementById('resetProsodyBtn'),
+  themeToggleBtn: document.getElementById('themeToggleBtn'),
+  themeIconSun: document.getElementById('themeIconSun'),
+  themeIconMoon: document.getElementById('themeIconMoon'),
+  editorPanel: document.querySelector('.editor-panel'),
+};
+
+// ---- Helpers ----
+
+function normalizeTextForKokoro(text) {
+  return text
+    .replace(/[—–]/g, ', ')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/\.{3,}/g, ', ')
+    .replace(/[*_`#<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/([^.!?])$/, '$1.');
+}
+
+function cacheKey(text) {
+  if (state.engine === 'kokoro') {
+    return `kokoro|${state.kokoroQuality}|${state.selectedKokoroVoice}|${state.rate}|${text}`;
+  }
+  return `neural|${state.selectedNeuralVoice}|${state.rate}|${state.pitch}|${text}`;
+}
+
+function setCached(key, blob) {
+  if (state.audioCache.size > 200) {
+    const first = state.audioCache.keys().next().value;
+    state.audioCache.delete(first);
+  }
+  state.audioCache.set(key, blob);
+}
+
+function splitIntoSentences(text) {
+  const cleaned = text.trim();
+  if (!cleaned) return [];
+  let raw = [];
+  if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+    const seg = new Intl.Segmenter('en', { granularity: 'sentence' });
+    for (const s of seg.segment(cleaned)) {
+      const t = s.segment.trim();
+      if (t) raw.push(t);
+    }
+  } else {
+    raw = cleaned.split(/(?<=[.!?])\s+|\n+/).map(s => s.trim()).filter(Boolean);
+  }
+
+  // Split overly long sentences (>180 chars) at commas/semicolons so Kokoro never drifts into noise
+  const out = [];
+  for (const s of raw) {
+    if (s.length <= 180) {
+      out.push(s);
+    } else {
+      const parts = s.split(/(?<=[,;:])\s+/);
+      let buf = '';
+      for (const p of parts) {
+        if (buf && (buf.length + p.length + 1) > 180) {
+          out.push(buf.trim());
+          buf = p;
+        } else {
+          buf = buf ? `${buf} ${p}` : p;
+        }
+      }
+      if (buf.trim()) out.push(buf.trim());
+    }
+  }
+  return out;
+}
+
+// ---- Voice & Engine UI ----
+
+function syncEngineUI() {
+  const isKokoro = state.engine === 'kokoro';
+  el.engineKokoroBtn.classList.toggle('active', isKokoro);
+  el.engineNeuralBtn.classList.toggle('active', !isKokoro);
+  el.engineKokoroBtn.setAttribute('aria-selected', String(isKokoro));
+  el.engineNeuralBtn.setAttribute('aria-selected', String(!isKokoro));
+  el.kokoroQualityRow.classList.toggle('hidden', !isKokoro);
+  el.engineBadge.textContent = isKokoro ? 'AI 本地模型 (无损纯净)' : '微软 Neural 真人音色';
+  renderVoiceOptions();
+}
+
+function renderVoiceOptions() {
+  el.voiceSelect.innerHTML = '';
+  const list = state.engine === 'kokoro' ? KOKORO_VOICES : NEURAL_VOICES;
+  const filtered = list.filter(v => {
+    if (state.accentFilter === 'all') return true;
+    if (state.accentFilter === 'other') return v.lang !== 'en-US' && v.lang !== 'en-GB';
+    return v.lang === state.accentFilter;
+  });
+
+  if (filtered.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '当前筛选下暂无音色';
+    el.voiceSelect.appendChild(opt);
+    return;
+  }
+
+  filtered.forEach(v => {
+    const opt = document.createElement('option');
+    opt.value = v.id;
+    opt.textContent = v.label;
+    el.voiceSelect.appendChild(opt);
+  });
+
+  if (state.engine === 'kokoro') {
+    el.voiceSelectLabel.textContent = 'Kokoro-82M AI 音色（全部加载完成后统一播放）';
+    const exists = filtered.some(v => v.id === state.selectedKokoroVoice);
+    if (!exists) state.selectedKokoroVoice = filtered[0].id;
+    el.voiceSelect.value = state.selectedKokoroVoice;
+    el.voiceHint.textContent = state.kokoroModelReady
+      ? 'AI 模型已就绪（WASM 纯净模式 + 25ms 淡入淡出降噪），点击播放将统一生成全文后再流畅朗读。'
+      : '已禁用易出杂音的 WebGPU 着色器，默认使用 fp32 无损精度 + 淡入淡出降噪；首次需下载模型并自动缓存。';
+  } else {
+    el.voiceSelectLabel.textContent = '微软 Edge Neural 音色（全部加载完成后统一播放）';
+    const exists = filtered.some(v => v.id === state.selectedNeuralVoice);
+    if (!exists) state.selectedNeuralVoice = filtered[0].id;
+    el.voiceSelect.value = state.selectedNeuralVoice;
+    el.voiceHint.textContent = '使用微软 Neural 在线音色，点击播放后将并发预加载全文语音再统一朗读。';
+  }
+}
+
+// ---- Stats & Sentences ----
+
+function updateStatsAndSentences() {
+  const text = el.textInput.value;
+  state.sentences = splitIntoSentences(text);
+  const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+  const estSec = Math.round((words / (150 * state.rate)) * 60);
+  const mins = Math.floor(estSec / 60);
+  const secs = estSec % 60;
+  el.wordCount.textContent = `${words} 词`;
+  el.sentenceCount.textContent = `${state.sentences.length} 句`;
+  el.estTime.textContent = mins > 0 ? `预计 ${mins} 分 ${secs} 秒` : `预计 ${secs} 秒`;
+  if (state.currentIndex >= state.sentences.length) state.currentIndex = 0;
+  renderSentences();
+  updateProgress();
+}
+
+function renderSentences() {
+  el.sentencesContainer.innerHTML = '';
+  if (state.sentences.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'helper-text';
+    p.textContent = '请先在"编辑文本"中输入英文内容或加载示例文章。';
+    el.sentencesContainer.appendChild(p);
+    return;
+  }
+  state.sentences.forEach((sentence, idx) => {
+    const div = document.createElement('div');
+    div.className = 'sentence-item' + (idx === state.currentIndex ? ' active' : '');
+    div.dataset.index = String(idx);
+    div.textContent = sentence;
+    div.title = '点击从这一句开始朗读';
+    div.addEventListener('click', () => jumpToSentence(idx));
+    el.sentencesContainer.appendChild(div);
+  });
+}
+
+function setActiveSentenceUI(index) {
+  el.sentencesContainer.querySelectorAll('.sentence-item').forEach((item, i) => {
+    item.classList.toggle('active', i === index);
+    if (i === index) item.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
+  updateProgress();
+}
+
+function updateProgress() {
+  const total = state.sentences.length;
+  const cur = total === 0 ? 0 : Math.min(state.currentIndex + 1, total);
+  el.progressBar.style.width = total ? `${Math.round((cur / total) * 100)}%` : '0%';
+  el.progressLabel.textContent = `${cur} / ${total}`;
+}
+
+function updatePlaybackUI(msg = '') {
+  if (msg) {
+    el.statusDot.className = 'status-dot playing';
+    el.statusText.textContent = msg;
+    el.visualizer.classList.remove('active');
+    el.playIcon.classList.add('hidden');
+    el.pauseIcon.classList.remove('hidden');
+    el.playBtnText.textContent = '取消';
+  } else if (state.isPlaying && !state.isPaused) {
+    el.statusDot.className = 'status-dot playing';
+    el.statusText.textContent = `正在朗读 (${state.currentIndex + 1}/${state.sentences.length})`;
+    el.visualizer.classList.add('active');
+    el.playIcon.classList.add('hidden');
+    el.pauseIcon.classList.remove('hidden');
+    el.playBtnText.textContent = '暂停朗读';
+  } else if (state.isPaused) {
+    el.statusDot.className = 'status-dot paused';
+    el.statusText.textContent = '已暂停';
+    el.visualizer.classList.remove('active');
+    el.playIcon.classList.remove('hidden');
+    el.pauseIcon.classList.add('hidden');
+    el.playBtnText.textContent = '继续朗读';
+  } else {
+    el.statusDot.className = 'status-dot idle';
+    el.statusText.textContent = '准备就绪';
+    el.visualizer.classList.remove('active');
+    el.playIcon.classList.remove('hidden');
+    el.pauseIcon.classList.add('hidden');
+    el.playBtnText.textContent = '开始朗读';
+  }
+}
+
+function switchMode(mode) {
+  state.mode = mode;
+  const isRead = mode === 'read';
+  if (isRead) updateStatsAndSentences();
+  el.tabRead.classList.toggle('active', isRead);
+  el.tabEdit.classList.toggle('active', !isRead);
+  el.tabRead.setAttribute('aria-selected', String(isRead));
+  el.tabEdit.setAttribute('aria-selected', String(!isRead));
+  el.editView.classList.toggle('hidden', isRead);
+  el.readView.classList.toggle('hidden', !isRead);
+}
+
+// ---- Kokoro Worker Batch Preload ----
+
+function getOrCreateKokoroWorker() {
+  if (!state.kokoroWorker) {
+    state.kokoroWorker = new Worker('kokoro.worker.js', { type: 'module' });
+  }
+  return state.kokoroWorker;
+}
+
+function preloadKokoroAllThenPlay(startIndex = 0) {
+  const myRunId = ++state.runId;
+  const uncached = [];
+  for (let i = startIndex; i < state.sentences.length; i++) {
+    const raw = state.sentences[i];
+    const key = cacheKey(raw);
+    if (!state.audioCache.has(key)) {
+      uncached.push({ index: i, text: normalizeTextForKokoro(raw), cacheKey: key });
+    }
+  }
+
+  if (uncached.length === 0) {
+    state.isPreloading = false;
+    el.batchProgressBox.classList.add('hidden');
+    playFromCache(myRunId);
+    return;
+  }
+
+  const worker = getOrCreateKokoroWorker();
+  const batchId = ++state.batchId;
+  state.isPreloading = true;
+
+  el.batchProgressBox.classList.remove('hidden');
+  el.batchProgressText.textContent = state.kokoroModelReady
+    ? `正在统一生成全文 AI 语音 (0 / ${uncached.length} 句)...`
+    : '正在加载无损 AI 模型（首次下载后自动缓存）...';
+  el.batchProgressPct.textContent = '0%';
+  el.batchProgressBar.style.width = '0%';
+  updatePlaybackUI(`准备 AI 语音 (0/${uncached.length})...`);
+
+  worker.onmessage = (event) => {
+    const msg = event.data;
+    if (msg.batchId && msg.batchId !== state.batchId) return;
+    if (myRunId !== state.runId) return;
+
+    if (msg.type === 'model-progress') {
+      el.batchProgressText.textContent = `首次下载 ${msg.dtype.toUpperCase()} 模型中（之后自动缓存）...`;
+      el.batchProgressPct.textContent = `${msg.pct}%`;
+      el.batchProgressBar.style.width = `${msg.pct}%`;
+    } else if (msg.type === 'model-ready') {
+      state.kokoroModelReady = true;
+      renderVoiceOptions();
+      el.batchProgressText.textContent = `模型就绪，正在统一生成全文语音 (0 / ${uncached.length} 句)...`;
+      el.batchProgressPct.textContent = '0%';
+      el.batchProgressBar.style.width = '0%';
+    } else if (msg.type === 'item-ready') {
+      setCached(msg.cacheKey, msg.blob);
+      const pct = Math.round((msg.doneCount / msg.totalCount) * 100);
+      el.batchProgressText.textContent = `正在统一生成全文语音 (${msg.doneCount} / ${msg.totalCount} 句)...`;
+      el.batchProgressPct.textContent = `${pct}%`;
+      el.batchProgressBar.style.width = `${pct}%`;
+      updatePlaybackUI(`生成全文语音 (${msg.doneCount}/${msg.totalCount})...`);
+    } else if (msg.type === 'batch-done') {
+      state.isPreloading = false;
+      el.batchProgressText.textContent = '全部语音已就绪，开始统一朗读！';
+      el.batchProgressPct.textContent = '100%';
+      el.batchProgressBar.style.width = '100%';
+      setTimeout(() => el.batchProgressBox.classList.add('hidden'), 600);
+      playFromCache(myRunId);
+    } else if (msg.type === 'error') {
+      state.isPreloading = false;
+      el.batchProgressBox.classList.add('hidden');
+      alert(`AI 语音生成失败：${msg.error}`);
+      stopPlayback();
+    }
+  };
+
+  worker.postMessage({
+    type: 'generate-batch',
+    batchId,
+    items: uncached,
+    voice: state.selectedKokoroVoice,
+    speed: state.rate,
+    quality: state.kokoroQuality,
+  });
+}
+
+// ---- Edge Neural Batch Preload ----
+
+async function fetchNeuralBlob(text) {
+  const key = cacheKey(text);
+  if (state.audioCache.has(key)) return state.audioCache.get(key);
+
+  const res = await fetch('/api/tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      text,
+      voice: state.selectedNeuralVoice,
+      rate: state.rate,
+      pitch: state.pitch,
+    }),
+  });
+  if (!res.ok) throw new Error(`TTS 服务返回 ${res.status}`);
+  const blob = await res.blob();
+  setCached(key, blob);
+  return blob;
+}
+
+async function preloadNeuralAllThenPlay(startIndex = 0) {
+  const myRunId = ++state.runId;
+  const toLoad = [];
+  for (let i = startIndex; i < state.sentences.length; i++) {
+    if (!state.audioCache.has(cacheKey(state.sentences[i]))) {
+      toLoad.push(i);
+    }
+  }
+
+  if (toLoad.length === 0) {
+    state.isPreloading = false;
+    el.batchProgressBox.classList.add('hidden');
+    playFromCache(myRunId);
+    return;
+  }
+
+  state.isPreloading = true;
+  const total = toLoad.length;
+  el.batchProgressBox.classList.remove('hidden');
+  el.batchProgressText.textContent = `正在预加载全文语音 (0 / ${total} 句)...`;
+  el.batchProgressPct.textContent = '0%';
+  el.batchProgressBar.style.width = '0%';
+  updatePlaybackUI(`预加载全文语音 (0/${total})...`);
+
+  let doneCount = 0;
+  let nextIdx = 0;
+  const CONCURRENCY = 4;
+
+  async function worker() {
+    while (nextIdx < toLoad.length) {
+      if (myRunId !== state.runId) return;
+      const sIdx = toLoad[nextIdx++];
+      try {
+        await fetchNeuralBlob(state.sentences[sIdx]);
+      } catch (err) {
+        console.warn(`Sentence ${sIdx} failed:`, err);
+      }
+      doneCount++;
+      const pct = Math.round((doneCount / total) * 100);
+      el.batchProgressText.textContent = `正在预加载全文语音 (${doneCount} / ${total} 句)...`;
+      el.batchProgressPct.textContent = `${pct}%`;
+      el.batchProgressBar.style.width = `${pct}%`;
+      updatePlaybackUI(`预加载全文语音 (${doneCount}/${total})...`);
+    }
+  }
+
+  const workers = [];
+  for (let w = 0; w < Math.min(CONCURRENCY, toLoad.length); w++) workers.push(worker());
+  await Promise.all(workers);
+
+  if (myRunId !== state.runId) return;
+  state.isPreloading = false;
+  el.batchProgressBox.classList.add('hidden');
+  playFromCache(myRunId);
+}
+
+// ---- Unified Playback ----
+
+function preloadAllThenPlay(startIndex = 0) {
+  state.isPlaying = true;
+  state.isPaused = false;
+  state.currentIndex = startIndex;
+  switchMode('read');
+
+  if (state.engine === 'kokoro') {
+    preloadKokoroAllThenPlay(startIndex);
+  } else {
+    preloadNeuralAllThenPlay(startIndex);
+  }
+}
+
+function clearTimersAndAudio() {
+  if (state.pauseTimer) { clearTimeout(state.pauseTimer); state.pauseTimer = null; }
+  if (state.currentAudio) { state.currentAudio.pause(); state.currentAudio = null; }
+}
+
+function playFromCache(myRunId) {
+  if (myRunId !== state.runId || !state.isPlaying || state.isPaused) return;
+  const text = state.sentences[state.currentIndex];
+  if (!text) { stopPlayback(); return; }
+
+  setActiveSentenceUI(state.currentIndex);
+  updatePlaybackUI();
+
+  const blob = state.audioCache.get(cacheKey(text));
+  if (!blob) {
+    handleSentenceFinished(myRunId);
+    return;
+  }
+
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  state.currentAudio = audio;
+  audio.onended = () => { URL.revokeObjectURL(url); handleSentenceFinished(myRunId); };
+  audio.onerror = () => { URL.revokeObjectURL(url); handleSentenceFinished(myRunId); };
+  audio.play();
+}
+
+function handleSentenceFinished(myRunId) {
+  if (myRunId !== state.runId || !state.isPlaying || state.isPaused) return;
+  if (state.currentIndex < state.sentences.length - 1) {
+    state.currentIndex++;
+    state.pauseTimer = setTimeout(() => {
+      if (myRunId === state.runId && state.isPlaying && !state.isPaused) playFromCache(myRunId);
+    }, state.pauseMs);
+  } else if (state.loop) {
+    state.currentIndex = 0;
+    state.pauseTimer = setTimeout(() => {
+      if (myRunId === state.runId && state.isPlaying && !state.isPaused) playFromCache(myRunId);
+    }, Math.max(state.pauseMs, 500));
+  } else {
+    state.isPlaying = false;
+    state.isPaused = false;
+    updatePlaybackUI();
+  }
+}
+
+function stopPlayback() {
+  state.runId++;
+  state.batchId++;
+  state.isPreloading = false;
+  if (state.kokoroWorker) state.kokoroWorker.postMessage({ type: 'cancel' });
+  clearTimersAndAudio();
+  state.isPlaying = false;
+  state.isPaused = false;
+  state.currentIndex = 0;
+  el.batchProgressBox.classList.add('hidden');
+  setActiveSentenceUI(0);
+  updatePlaybackUI();
+}
+
+function togglePlayPause() {
+  if (state.sentences.length === 0) updateStatsAndSentences();
+  if (state.sentences.length === 0) return;
+
+  if (state.isPreloading) { stopPlayback(); return; }
+  if (!state.isPlaying) { preloadAllThenPlay(state.currentIndex); return; }
+
+  if (state.isPaused) {
+    state.isPaused = false;
+    if (state.currentAudio) state.currentAudio.play();
+    else playFromCache(state.runId);
+    updatePlaybackUI();
+  } else {
+    state.isPaused = true;
+    if (state.currentAudio) state.currentAudio.pause();
+    updatePlaybackUI();
+  }
+}
+
+function jumpToSentence(index) {
+  if (index < 0 || index >= state.sentences.length) return;
+  clearTimersAndAudio();
+  state.currentIndex = index;
+  state.isPlaying = true;
+  state.isPaused = false;
+  switchMode('read');
+
+  if (state.audioCache.has(cacheKey(state.sentences[index]))) {
+    state.runId++;
+    playFromCache(state.runId);
+  } else {
+    preloadAllThenPlay(index);
+  }
+}
+
+// ---- Preview ----
+
+async function previewSelectedVoice() {
+  stopPlayback();
+  const sample = 'Hello! This is a natural voice preview. Let us read English together with warmth and clarity.';
+  const key = cacheKey(sample);
+
+  if (state.audioCache.has(key)) {
+    const url = URL.createObjectURL(state.audioCache.get(key));
+    const audio = new Audio(url);
+    state.currentAudio = audio;
+    audio.onended = () => URL.revokeObjectURL(url);
+    await audio.play();
+    return;
+  }
+
+  if (state.engine === 'kokoro') {
+    const worker = getOrCreateKokoroWorker();
+    const batchId = ++state.batchId;
+    el.previewVoiceBtn.textContent = 'AI 生成中...';
+    el.batchProgressBox.classList.remove('hidden');
+    el.batchProgressText.textContent = state.kokoroModelReady ? '生成试听语音中...' : '首次加载 AI 模型中...';
+    el.batchProgressPct.textContent = '0%';
+    el.batchProgressBar.style.width = '0%';
+
+    worker.onmessage = async (event) => {
+      const msg = event.data;
+      if (msg.batchId && msg.batchId !== state.batchId) return;
+      if (msg.type === 'model-progress') {
+        el.batchProgressText.textContent = `首次下载 ${msg.dtype.toUpperCase()} 模型中...`;
+        el.batchProgressPct.textContent = `${msg.pct}%`;
+        el.batchProgressBar.style.width = `${msg.pct}%`;
+      } else if (msg.type === 'model-ready') {
+        state.kokoroModelReady = true;
+        renderVoiceOptions();
+      } else if (msg.type === 'item-ready') {
+        setCached(msg.cacheKey, msg.blob);
+        el.batchProgressBox.classList.add('hidden');
+        el.previewVoiceBtn.textContent = '试听当前音色';
+        const url = URL.createObjectURL(msg.blob);
+        const audio = new Audio(url);
+        state.currentAudio = audio;
+        audio.onended = () => URL.revokeObjectURL(url);
+        await audio.play();
+      } else if (msg.type === 'error') {
+        el.batchProgressBox.classList.add('hidden');
+        el.previewVoiceBtn.textContent = '试听当前音色';
+        alert(`AI 试听失败：${msg.error}`);
+      }
+    };
+
+    worker.postMessage({
+      type: 'generate-batch',
+      batchId,
+      items: [{ index: 0, text: normalizeTextForKokoro(sample), cacheKey: key }],
+      voice: state.selectedKokoroVoice,
+      speed: state.rate,
+      quality: state.kokoroQuality,
+    });
+    return;
+  }
+
+  try {
+    el.previewVoiceBtn.textContent = '加载中...';
+    const blob = await fetchNeuralBlob(sample);
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    state.currentAudio = audio;
+    audio.onended = () => URL.revokeObjectURL(url);
+    await audio.play();
+  } catch (err) {
+    alert(`试听失败：${err.message}`);
+  } finally {
+    el.previewVoiceBtn.textContent = '试听当前音色';
+  }
+}
+
+// ---- Theme & Persistence ----
+
+function applyTheme(theme) {
+  state.theme = theme;
+  document.documentElement.setAttribute('data-theme', theme);
+  el.themeIconSun.classList.toggle('hidden', theme === 'dark');
+  el.themeIconMoon.classList.toggle('hidden', theme !== 'dark');
+}
+
+function saveSettings() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify({
+    engine: state.engine,
+    kokoroQuality: state.kokoroQuality,
+    selectedKokoroVoice: state.selectedKokoroVoice,
+    selectedNeuralVoice: state.selectedNeuralVoice,
+    rate: state.rate,
+    pitch: state.pitch,
+    pauseMs: state.pauseMs,
+    loop: state.loop,
+    theme: state.theme,
+    lastText: el.textInput.value,
+  }));
+}
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) { el.textInput.value = PRESETS.story; } else {
+      const s = JSON.parse(raw);
+      if (s.engine === 'kokoro' || s.engine === 'neural') state.engine = s.engine;
+      if (s.kokoroQuality === 'fp32' || s.kokoroQuality === 'q8') state.kokoroQuality = s.kokoroQuality;
+      if (s.selectedKokoroVoice) state.selectedKokoroVoice = s.selectedKokoroVoice;
+      if (s.selectedNeuralVoice) state.selectedNeuralVoice = s.selectedNeuralVoice;
+      if (typeof s.rate === 'number') state.rate = s.rate;
+      if (typeof s.pitch === 'number') state.pitch = s.pitch;
+      if (typeof s.pauseMs === 'number') state.pauseMs = s.pauseMs;
+      if (typeof s.loop === 'boolean') state.loop = s.loop;
+      if (s.theme) applyTheme(s.theme);
+      el.textInput.value = (typeof s.lastText === 'string' && s.lastText.trim()) ? s.lastText : PRESETS.story;
+    }
+  } catch { el.textInput.value = PRESETS.story; }
+
+  el.kokoroQualitySelect.value = state.kokoroQuality;
+  el.rateSlider.value = String(state.rate);
+  el.rateValue.textContent = `${state.rate.toFixed(2)}x`;
+  el.pitchSlider.value = String(state.pitch);
+  el.pitchValue.textContent = state.pitch.toFixed(2);
+  el.pauseSlider.value = String(state.pauseMs);
+  el.pauseValue.textContent = `${state.pauseMs} ms`;
+  el.loopToggle.checked = state.loop;
+  syncEngineUI();
+}
+
+function bindEvents() {
+  el.tabEdit.addEventListener('click', () => switchMode('edit'));
+  el.tabRead.addEventListener('click', () => switchMode('read'));
+
+  el.engineKokoroBtn.addEventListener('click', () => {
+    stopPlayback(); state.engine = 'kokoro'; syncEngineUI(); saveSettings();
+  });
+  el.engineNeuralBtn.addEventListener('click', () => {
+    stopPlayback(); state.engine = 'neural'; syncEngineUI(); saveSettings();
+  });
+  el.kokoroQualitySelect.addEventListener('change', e => {
+    stopPlayback(); state.kokoroQuality = e.target.value; state.kokoroModelReady = false; saveSettings();
+  });
+
+  el.textInput.addEventListener('input', () => { updateStatsAndSentences(); saveSettings(); });
+
+  el.presetSelect.addEventListener('change', e => {
+    const key = e.target.value;
+    if (!key || !PRESETS[key]) return;
+    stopPlayback();
+    el.textInput.value = PRESETS[key];
+    updateStatsAndSentences();
+    saveSettings();
+    e.target.value = '';
+  });
+
+  el.fileInput.addEventListener('change', async e => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    stopPlayback();
+    el.textInput.value = await file.text();
+    updateStatsAndSentences();
+    saveSettings();
+    e.target.value = '';
+  });
+
+  el.editorPanel.addEventListener('dragover', e => { e.preventDefault(); el.editorPanel.classList.add('drag-over'); });
+  el.editorPanel.addEventListener('dragleave', () => el.editorPanel.classList.remove('drag-over'));
+  el.editorPanel.addEventListener('drop', async e => {
+    e.preventDefault();
+    el.editorPanel.classList.remove('drag-over');
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    stopPlayback();
+    el.textInput.value = await file.text();
+    updateStatsAndSentences();
+    saveSettings();
+  });
+
+  el.clearTextBtn.addEventListener('click', () => {
+    stopPlayback(); el.textInput.value = ''; updateStatsAndSentences(); saveSettings(); switchMode('edit');
+  });
+
+  el.playPauseBtn.addEventListener('click', togglePlayPause);
+  el.stopBtn.addEventListener('click', stopPlayback);
+  el.prevBtn.addEventListener('click', () => jumpToSentence(Math.max(0, state.currentIndex - 1)));
+  el.nextBtn.addEventListener('click', () => jumpToSentence(Math.min(state.sentences.length - 1, state.currentIndex + 1)));
+
+  el.accentFilter.addEventListener('click', e => {
+    const btn = e.target.closest('.pill');
+    if (!btn) return;
+    el.accentFilter.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    state.accentFilter = btn.dataset.accent;
+    renderVoiceOptions();
+  });
+
+  el.voiceSelect.addEventListener('change', e => {
+    if (state.engine === 'kokoro') state.selectedKokoroVoice = e.target.value;
+    else state.selectedNeuralVoice = e.target.value;
+    saveSettings();
+  });
+
+  el.previewVoiceBtn.addEventListener('click', previewSelectedVoice);
+
+  el.rateSlider.addEventListener('input', e => {
+    state.rate = Number(e.target.value);
+    el.rateValue.textContent = `${state.rate.toFixed(2)}x`;
+    updateStatsAndSentences();
+    saveSettings();
+  });
+
+  el.pitchSlider.addEventListener('input', e => {
+    state.pitch = Number(e.target.value);
+    el.pitchValue.textContent = state.pitch.toFixed(2);
+    saveSettings();
+  });
+
+  el.pauseSlider.addEventListener('input', e => {
+    state.pauseMs = Number(e.target.value);
+    el.pauseValue.textContent = `${state.pauseMs} ms`;
+    saveSettings();
+  });
+
+  el.loopToggle.addEventListener('change', e => { state.loop = e.target.checked; saveSettings(); });
+
+  el.resetProsodyBtn.addEventListener('click', () => {
+    state.rate = 1.0; state.pitch = 1.0; state.pauseMs = 0;
+    el.rateSlider.value = '1.00'; el.rateValue.textContent = '1.00x';
+    el.pitchSlider.value = '1.00'; el.pitchValue.textContent = '1.00';
+    el.pauseSlider.value = '0'; el.pauseValue.textContent = '0 ms';
+    updateStatsAndSentences();
+    saveSettings();
+  });
+
+  el.themeToggleBtn.addEventListener('click', () => { applyTheme(state.theme === 'dark' ? 'light' : 'dark'); saveSettings(); });
+
+  document.addEventListener('keydown', e => {
+    const tag = document.activeElement?.tagName;
+    if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT') return;
+    if (e.code === 'Space') { e.preventDefault(); togglePlayPause(); }
+    else if (e.code === 'ArrowLeft') jumpToSentence(Math.max(0, state.currentIndex - 1));
+    else if (e.code === 'ArrowRight') jumpToSentence(Math.min(state.sentences.length - 1, state.currentIndex + 1));
+  });
+}
+
+// ---- Init ----
+loadSettings();
+bindEvents();
+updateStatsAndSentences();
