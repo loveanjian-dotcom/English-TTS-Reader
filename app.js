@@ -99,6 +99,7 @@ const el = {
   prevBtn: document.getElementById('prevBtn'),
   nextBtn: document.getElementById('nextBtn'),
   stopBtn: document.getElementById('stopBtn'),
+  downloadAudioBtn: document.getElementById('downloadAudioBtn'),
   batchProgressBox: document.getElementById('batchProgressBox'),
   batchProgressText: document.getElementById('batchProgressText'),
   batchProgressPct: document.getElementById('batchProgressPct'),
@@ -616,6 +617,168 @@ function jumpToSentence(index) {
   }
 }
 
+
+// ---- Download full audio (MP3) ----
+
+function setDownloadProgress(text, pct) {
+  el.batchProgressBox.classList.remove('hidden');
+  el.batchProgressText.textContent = text;
+  el.batchProgressPct.textContent = `${pct}%`;
+  el.batchProgressBar.style.width = `${pct}%`;
+}
+
+function generateMissingKokoro(uncached) {
+  return new Promise((resolve, reject) => {
+    const worker = getOrCreateKokoroWorker();
+    const batchId = ++state.batchId;
+    worker.onmessage = (event) => {
+      const msg = event.data;
+      if (msg.batchId && msg.batchId !== batchId) return;
+      if (msg.type === 'model-progress') {
+        setDownloadProgress(`首次下载 ${msg.dtype.toUpperCase()} 模型中（之后自动缓存）...`, msg.pct);
+      } else if (msg.type === 'model-ready') {
+        state.kokoroModelReady = true;
+        renderVoiceOptions();
+      } else if (msg.type === 'item-ready') {
+        setCached(msg.cacheKey, msg.blob);
+        setDownloadProgress(`正在生成全文语音 (${msg.doneCount} / ${msg.totalCount} 句)...`,
+          Math.round((msg.doneCount / msg.totalCount) * 100));
+      } else if (msg.type === 'batch-done') {
+        resolve();
+      } else if (msg.type === 'error') {
+        reject(new Error(msg.error));
+      }
+    };
+    worker.postMessage({
+      type: 'generate-batch',
+      batchId,
+      items: uncached,
+      voice: state.selectedKokoroVoice,
+      speed: state.rate,
+      quality: state.kokoroQuality,
+    });
+  });
+}
+
+async function ensureAllAudioForDownload() {
+  const missing = [];
+  state.sentences.forEach((raw, i) => {
+    const key = cacheKey(raw);
+    if (!state.audioCache.has(key)) missing.push({ index: i, text: raw, cacheKey: key });
+  });
+  if (missing.length === 0) return;
+  if (state.engine === 'kokoro') {
+    await generateMissingKokoro(missing.map(m => ({
+      index: m.index, text: normalizeTextForKokoro(m.text), cacheKey: m.cacheKey,
+    })));
+  } else {
+    let done = 0, next = 0;
+    async function worker() {
+      while (next < missing.length) {
+        const m = missing[next++];
+        await fetchNeuralBlob(m.text);
+        done++;
+        setDownloadProgress(`正在生成全文语音 (${done} / ${missing.length} 句)...`,
+          Math.round((done / missing.length) * 100));
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, missing.length) }, worker));
+  }
+}
+
+function encodeWavFromPcm(samples, sampleRate) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+  writeStr(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, 'WAVE'); writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  writeStr(36, 'data'); view.setUint32(40, samples.length * 2, true);
+  let off = 44;
+  for (let i = 0; i < samples.length; i++, off += 2) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(off, v < 0 ? v * 0x8000 : v * 0x7FFF, true);
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+function encodeMp3FromPcm(samples, sampleRate) {
+  const encoder = new lamejs.Mp3Encoder(1, sampleRate, 128);
+  const parts = [];
+  const chunk = 1152;
+  for (let i = 0; i < samples.length; i += chunk) {
+    const slice = samples.subarray(i, i + chunk);
+    const int16 = new Int16Array(slice.length);
+    for (let j = 0; j < slice.length; j++) {
+      const v = Math.max(-1, Math.min(1, slice[j]));
+      int16[j] = v < 0 ? v * 0x8000 : v * 0x7FFF;
+    }
+    const data = encoder.encodeBuffer(int16);
+    if (data.length) parts.push(new Uint8Array(data));
+  }
+  const end = encoder.flush();
+  if (end.length) parts.push(new Uint8Array(end));
+  return new Blob(parts, { type: 'audio/mpeg' });
+}
+
+async function downloadFullAudio() {
+  if (state.sentences.length === 0) updateStatsAndSentences();
+  if (state.sentences.length === 0) { alert('请先输入英文文本。'); return; }
+  const btn = el.downloadAudioBtn;
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = '正在准备音频...';
+  try {
+    await ensureAllAudioForDownload();
+    setDownloadProgress('正在拼接全文音频...', 100);
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const buffers = [];
+    for (const raw of state.sentences) {
+      const blob = state.audioCache.get(cacheKey(raw));
+      if (!blob) continue;
+      buffers.push(await ctx.decodeAudioData(await blob.arrayBuffer()));
+    }
+    if (buffers.length === 0) throw new Error('没有可下载的语音，请先点播放生成一次。');
+    const sampleRate = buffers[0].sampleRate;
+    const pauseSamples = Math.round(sampleRate * state.pauseMs / 1000);
+    const total = buffers.reduce((sum, b) => sum + b.length, 0) + pauseSamples * (buffers.length - 1);
+    const merged = new Float32Array(total);
+    let offset = 0;
+    buffers.forEach((b, idx) => {
+      const ch0 = b.getChannelData(0);
+      if (b.numberOfChannels > 1) {
+        const ch1 = b.getChannelData(1);
+        for (let i = 0; i < b.length; i++) merged[offset + i] = (ch0[i] + ch1[i]) / 2;
+      } else {
+        merged.set(ch0, offset);
+      }
+      offset += b.length + (idx < buffers.length - 1 ? pauseSamples : 0);
+    });
+    await ctx.close();
+    const useMp3 = typeof lamejs !== 'undefined';
+    const outBlob = useMp3 ? encodeMp3FromPcm(merged, sampleRate) : encodeWavFromPcm(merged, sampleRate);
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const name = `voxflow-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.${useMp3 ? 'mp3' : 'wav'}`;
+    const url = URL.createObjectURL(outBlob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    setDownloadProgress('全文音频已下载！', 100);
+    setTimeout(() => el.batchProgressBox.classList.add('hidden'), 1200);
+  } catch (err) {
+    console.error(err);
+    el.batchProgressBox.classList.add('hidden');
+    alert(`下载音频失败：${err.message || err}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+}
+
 // ---- Preview ----
 
 async function previewSelectedVoice() {
@@ -801,6 +964,7 @@ function bindEvents() {
 
   el.playPauseBtn.addEventListener('click', togglePlayPause);
   el.stopBtn.addEventListener('click', stopPlayback);
+  el.downloadAudioBtn.addEventListener('click', downloadFullAudio);
   el.prevBtn.addEventListener('click', () => jumpToSentence(Math.max(0, state.currentIndex - 1)));
   el.nextBtn.addEventListener('click', () => jumpToSentence(Math.min(state.sentences.length - 1, state.currentIndex + 1)));
 
