@@ -133,6 +133,10 @@ const el = {
 
 function normalizeTextForKokoro(text) {
   return text
+    .replace(/\bQ&A\b/gi, 'Q and A')
+    .replace(/&/g, ' and ')
+    .replace(/(\d)\.(\d)/g, '$1 point $2')
+    .replace(/(\d)x\b/g, '$1 times')
     .replace(/[—–]/g, ', ')
     .replace(/[“”]/g, '"')
     .replace(/[‘’]/g, "'")
@@ -160,7 +164,8 @@ function setCached(key, blob) {
 }
 
 function splitIntoSentences(text) {
-  const cleaned = text.trim();
+  // 单个换行多半是复制时断的行，不是句子结束，先拼回去，避免半句被切成一句
+  const cleaned = text.replace(/([^.!?。！？])\n(?=[a-z])/g, '$1 ').trim();
   if (!cleaned) return [];
   let raw = [];
   if (typeof Intl !== 'undefined' && Intl.Segmenter) {
