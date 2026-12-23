@@ -138,7 +138,14 @@ self.onmessage = async (event) => {
       for (let i = 0; i < items.length; i++) {
         if (cancelled) return;
         const { index, text, cacheKey } = items[i];
-        const audioObj = await tts.generate(text, { voice, speed });
+        let audioObj;
+        try {
+          audioObj = await tts.generate(text, { voice, speed });
+        } catch (itemErr) {
+          // 单句失败不拖垮整批：报回主线程重试，其余句子继续生成
+          self.postMessage({ type: 'item-error', batchId, index, item: items[i], error: itemErr?.message || String(itemErr) });
+          continue;
+        }
         if (cancelled) return;
 
         const sr = audioObj.sampling_rate || 24000;

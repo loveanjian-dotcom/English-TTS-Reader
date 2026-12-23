@@ -150,7 +150,8 @@ function cacheKey(text) {
 }
 
 function setCached(key, blob) {
-  if (state.audioCache.size > 200) {
+  // 上限要够大：长文章生成时若把前面的句子挤出缓存，播放到那里就会缺音频被跳过
+  while (state.audioCache.size >= 2000 && !state.audioCache.has(key)) {
     const first = state.audioCache.keys().next().value;
     state.audioCache.delete(first);
   }
@@ -366,6 +367,7 @@ function runKokoroParallel(items, { onModelProgress, onModelReady, onItem } = {}
       lane.items.push(it); lane.load += it.text.length;
     });
     let doneTotal = 0, lanesDone = 0, settled = false;
+    const failedItems = [];
     lanes.forEach((lane, i) => {
       if (lane.items.length === 0) { lanesDone++; return; }
       const worker = getKokoroWorker(i);
@@ -381,7 +383,23 @@ function runKokoroParallel(items, { onModelProgress, onModelReady, onItem } = {}
           if (onItem) onItem(doneTotal, items.length);
         } else if (msg.type === 'batch-done') {
           lanesDone++;
-          if (lanesDone >= laneCount) { settled = true; resolve(); }
+          if (lanesDone >= laneCount && !settled) {
+            if (failedItems.length && !items._retried) {
+              // 失败的句子单独重试一次，仍失败才报错，绝不静默跳过
+              const retry = failedItems.splice(0);
+              retry._retried = true;
+              runKokoroParallel(retry, { onModelProgress, onModelReady })
+                .then(() => { settled = true; resolve(); })
+                .catch((e) => { settled = true; reject(e); });
+            } else if (failedItems.length) {
+              settled = true;
+              reject(new Error(`第 ${failedItems[0].index + 1} 句生成失败，请检查该句内容后重试`));
+            } else { settled = true; resolve(); }
+          }
+        } else if (msg.type === 'item-error') {
+          failedItems.push(msg.item);
+          doneTotal++;
+          if (onItem) onItem(doneTotal, items.length);
         } else if (msg.type === 'error') {
           settled = true; reject(new Error(msg.error));
         }
@@ -533,6 +551,14 @@ async function preloadNeuralAllThenPlay(startIndex = 0) {
   for (let w = 0; w < Math.min(CONCURRENCY, toLoad.length); w++) workers.push(worker());
   await Promise.all(workers);
 
+  // 失败的句子重试一次，避免播放时缺音频被跳过
+  for (const sIdx of toLoad) {
+    if (myRunId !== state.runId) return;
+    if (!state.audioCache.has(cacheKey(state.sentences[sIdx]))) {
+      try { await fetchNeuralBlob(state.sentences[sIdx]); } catch (err) { console.warn(`Sentence ${sIdx} retry failed:`, err); }
+    }
+  }
+
   if (myRunId !== state.runId) return;
   state.isPreloading = false;
   el.batchProgressBox.classList.add('hidden');
@@ -556,7 +582,7 @@ function preloadAllThenPlay(startIndex = 0) {
 
 function clearTimersAndAudio() {
   if (state.pauseTimer) { clearTimeout(state.pauseTimer); state.pauseTimer = null; }
-  if (state.currentAudio) { state.currentAudio.pause(); state.currentAudio = null; }
+  if (state.currentAudio) { state.currentAudio.onended = null; state.currentAudio.onerror = null; state.currentAudio.pause(); state.currentAudio = null; }
 }
 
 function playFromCache(myRunId) {
@@ -568,17 +594,44 @@ function playFromCache(myRunId) {
   updatePlaybackUI();
 
   const blob = state.audioCache.get(cacheKey(text));
-  if (!blob) {
-    handleSentenceFinished(myRunId);
+  if (!blob || blob.size < 1000) {
+    // 缺音频/音频损坏：重新生成这一句，绝不直接跳到下一句
+    if (blob) state.audioCache.delete(cacheKey(text));
+    if (state._regenIndex === state.currentIndex && state._regenCount >= 2) {
+      state.isPlaying = false;
+      updatePlaybackUI(`第 ${state.currentIndex + 1} 句语音生成失败，已暂停，请检查该句后重试`);
+      return;
+    }
+    state._regenCount = state._regenIndex === state.currentIndex ? (state._regenCount || 0) + 1 : 1;
+    state._regenIndex = state.currentIndex;
+    preloadAllThenPlay(state.currentIndex);
     return;
   }
+  state._regenIndex = -1;
+  state._regenCount = 0;
 
   const url = URL.createObjectURL(blob);
   const audio = new Audio(url);
   state.currentAudio = audio;
-  audio.onended = () => { URL.revokeObjectURL(url); handleSentenceFinished(myRunId); };
-  audio.onerror = () => { URL.revokeObjectURL(url); handleSentenceFinished(myRunId); };
-  audio.play();
+  let advanced = false;
+  const advance = () => {
+    if (advanced) return; // onended/onerror 可能都触发，只前进一次
+    advanced = true;
+    URL.revokeObjectURL(url);
+    if (state.currentAudio === audio) state.currentAudio = null;
+    handleSentenceFinished(myRunId);
+  };
+  audio.onended = advance;
+  audio.onerror = () => {
+    // 音频解码失败：删掉坏缓存重新生成，而不是跳过
+    state.audioCache.delete(cacheKey(text));
+    if (advanced) return;
+    advanced = true;
+    URL.revokeObjectURL(url);
+    if (state.currentAudio === audio) state.currentAudio = null;
+    if (myRunId === state.runId && state.isPlaying && !state.isPaused) preloadAllThenPlay(state.currentIndex);
+  };
+  audio.play().catch(() => { /* 被暂停/打断时忽略，等待用户操作 */ });
 }
 
 function handleSentenceFinished(myRunId) {
@@ -623,11 +676,12 @@ function togglePlayPause() {
 
   if (state.isPaused) {
     state.isPaused = false;
-    if (state.currentAudio) state.currentAudio.play();
+    if (state.currentAudio && !state.currentAudio.ended) state.currentAudio.play();
     else playFromCache(state.runId);
     updatePlaybackUI();
   } else {
     state.isPaused = true;
+    if (state.pauseTimer) { clearTimeout(state.pauseTimer); state.pauseTimer = null; }
     if (state.currentAudio) state.currentAudio.pause();
     updatePlaybackUI();
   }
