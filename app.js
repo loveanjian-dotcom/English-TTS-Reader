@@ -67,7 +67,7 @@ const state = {
   loop: false,
   theme: 'light',
   audioCache: new Map(),
-  kokoroWorker: null,
+  kokoroWorkers: [],
   batchId: 0,
   pauseTimer: null,
   currentAudio: null,
@@ -345,11 +345,54 @@ function switchMode(mode) {
 
 // ---- Kokoro Worker Batch Preload ----
 
-function getOrCreateKokoroWorker() {
-  if (!state.kokoroWorker) {
-    state.kokoroWorker = new Worker('kokoro.worker.js', { type: 'module' });
+function getKokoroWorker(i = 0) {
+  if (!state.kokoroWorkers[i]) {
+    state.kokoroWorkers[i] = new Worker('kokoro.worker.js', { type: 'module' });
   }
-  return state.kokoroWorker;
+  return state.kokoroWorkers[i];
+}
+
+// 多线程并行生成：把句子按长度均衡分给 2-3 个 Worker 同时生成，
+// 音质不变（仍是所选精度），全文等待时间大幅缩短。
+function runKokoroParallel(items, { onModelProgress, onModelReady, onItem } = {}) {
+  return new Promise((resolve, reject) => {
+    const cores = navigator.hardwareConcurrency || 4;
+    const laneCount = Math.max(1, Math.min(cores >= 8 ? 3 : 2, items.length));
+    const batchId = ++state.batchId;
+    // 按文本长度从长到短贪心分配，避免某个线程分到全是长句
+    const lanes = Array.from({ length: laneCount }, () => ({ items: [], load: 0 }));
+    [...items].sort((a, b) => b.text.length - a.text.length).forEach((it) => {
+      const lane = lanes.reduce((m, l) => (l.load < m.load ? l : m), lanes[0]);
+      lane.items.push(it); lane.load += it.text.length;
+    });
+    let doneTotal = 0, lanesDone = 0, settled = false;
+    lanes.forEach((lane, i) => {
+      if (lane.items.length === 0) { lanesDone++; return; }
+      const worker = getKokoroWorker(i);
+      worker.onmessage = (event) => {
+        const msg = event.data;
+        if (msg.batchId && msg.batchId !== batchId) return;
+        if (settled) return;
+        if (msg.type === 'model-progress') { if (onModelProgress) onModelProgress(msg); }
+        else if (msg.type === 'model-ready') { if (onModelReady) onModelReady(msg); }
+        else if (msg.type === 'item-ready') {
+          setCached(msg.cacheKey, msg.blob);
+          doneTotal++;
+          if (onItem) onItem(doneTotal, items.length);
+        } else if (msg.type === 'batch-done') {
+          lanesDone++;
+          if (lanesDone >= laneCount) { settled = true; resolve(); }
+        } else if (msg.type === 'error') {
+          settled = true; reject(new Error(msg.error));
+        }
+      };
+      worker.postMessage({
+        type: 'generate-batch', batchId, items: lane.items,
+        voice: state.selectedKokoroVoice, speed: state.rate, quality: state.kokoroQuality,
+      });
+    });
+    if (lanesDone >= laneCount && !settled) { settled = true; resolve(); }
+  });
 }
 
 function preloadKokoroAllThenPlay(startIndex = 0) {
@@ -370,62 +413,51 @@ function preloadKokoroAllThenPlay(startIndex = 0) {
     return;
   }
 
-  const worker = getOrCreateKokoroWorker();
-  const batchId = ++state.batchId;
   state.isPreloading = true;
 
   el.batchProgressBox.classList.remove('hidden');
   el.batchProgressText.textContent = state.kokoroModelReady
-    ? `正在统一生成全文 AI 语音 (0 / ${uncached.length} 句)...`
+    ? `正在并行生成全文 AI 语音 (0 / ${uncached.length} 句)...`
     : '正在加载无损 AI 模型（首次下载后自动缓存）...';
   el.batchProgressPct.textContent = '0%';
   el.batchProgressBar.style.width = '0%';
   updatePlaybackUI(`准备 AI 语音 (0/${uncached.length})...`);
 
-  worker.onmessage = (event) => {
-    const msg = event.data;
-    if (msg.batchId && msg.batchId !== state.batchId) return;
-    if (myRunId !== state.runId) return;
-
-    if (msg.type === 'model-progress') {
+  runKokoroParallel(uncached, {
+    onModelProgress: (msg) => {
+      if (myRunId !== state.runId) return;
       el.batchProgressText.textContent = `首次下载 ${msg.dtype.toUpperCase()} 模型中（之后自动缓存）...`;
       el.batchProgressPct.textContent = `${msg.pct}%`;
       el.batchProgressBar.style.width = `${msg.pct}%`;
-    } else if (msg.type === 'model-ready') {
+    },
+    onModelReady: () => {
       state.kokoroModelReady = true;
       renderVoiceOptions();
-      el.batchProgressText.textContent = `模型就绪，正在统一生成全文语音 (0 / ${uncached.length} 句)...`;
-      el.batchProgressPct.textContent = '0%';
-      el.batchProgressBar.style.width = '0%';
-    } else if (msg.type === 'item-ready') {
-      setCached(msg.cacheKey, msg.blob);
-      const pct = Math.round((msg.doneCount / msg.totalCount) * 100);
-      el.batchProgressText.textContent = `正在统一生成全文语音 (${msg.doneCount} / ${msg.totalCount} 句)...`;
+      if (myRunId !== state.runId) return;
+      el.batchProgressText.textContent = `模型就绪，正在并行生成全文语音 (0 / ${uncached.length} 句)...`;
+    },
+    onItem: (done, total) => {
+      if (myRunId !== state.runId) return;
+      const pct = Math.round((done / total) * 100);
+      el.batchProgressText.textContent = `正在并行生成全文语音 (${done} / ${total} 句)...`;
       el.batchProgressPct.textContent = `${pct}%`;
       el.batchProgressBar.style.width = `${pct}%`;
-      updatePlaybackUI(`生成全文语音 (${msg.doneCount}/${msg.totalCount})...`);
-    } else if (msg.type === 'batch-done') {
-      state.isPreloading = false;
-      el.batchProgressText.textContent = '全部语音已就绪，开始统一朗读！';
-      el.batchProgressPct.textContent = '100%';
-      el.batchProgressBar.style.width = '100%';
-      setTimeout(() => el.batchProgressBox.classList.add('hidden'), 600);
-      playFromCache(myRunId);
-    } else if (msg.type === 'error') {
-      state.isPreloading = false;
-      el.batchProgressBox.classList.add('hidden');
-      alert(`AI 语音生成失败：${msg.error}`);
-      stopPlayback();
-    }
-  };
-
-  worker.postMessage({
-    type: 'generate-batch',
-    batchId,
-    items: uncached,
-    voice: state.selectedKokoroVoice,
-    speed: state.rate,
-    quality: state.kokoroQuality,
+      updatePlaybackUI(`生成全文语音 (${done}/${total})...`);
+    },
+  }).then(() => {
+    if (myRunId !== state.runId) return;
+    state.isPreloading = false;
+    el.batchProgressText.textContent = '全部语音已就绪，开始统一朗读！';
+    el.batchProgressPct.textContent = '100%';
+    el.batchProgressBar.style.width = '100%';
+    setTimeout(() => el.batchProgressBox.classList.add('hidden'), 600);
+    playFromCache(myRunId);
+  }).catch((err) => {
+    if (myRunId !== state.runId) return;
+    state.isPreloading = false;
+    el.batchProgressBox.classList.add('hidden');
+    alert(`AI 语音生成失败：${err.message}`);
+    stopPlayback();
   });
 }
 
@@ -572,7 +604,7 @@ function stopPlayback() {
   state.runId++;
   state.batchId++;
   state.isPreloading = false;
-  if (state.kokoroWorker) state.kokoroWorker.postMessage({ type: 'cancel' });
+  state.kokoroWorkers.forEach((w) => w && w.postMessage({ type: 'cancel' }));
   clearTimersAndAudio();
   state.isPlaying = false;
   state.isPaused = false;
@@ -628,38 +660,14 @@ function setDownloadProgress(text, pct) {
 }
 
 function generateMissingKokoro(uncached) {
-  return new Promise((resolve, reject) => {
-    const worker = getOrCreateKokoroWorker();
-    const batchId = ++state.batchId;
-    worker.onmessage = (event) => {
-      const msg = event.data;
-      if (msg.batchId && msg.batchId !== batchId) return;
-      if (msg.type === 'model-progress') {
-        setDownloadProgress(`首次下载 ${msg.dtype.toUpperCase()} 模型中（之后自动缓存）...`, msg.pct);
-      } else if (msg.type === 'model-ready') {
-        state.kokoroModelReady = true;
-        renderVoiceOptions();
-      } else if (msg.type === 'item-ready') {
-        setCached(msg.cacheKey, msg.blob);
-        setDownloadProgress(`正在生成全文语音 (${msg.doneCount} / ${msg.totalCount} 句)...`,
-          Math.round((msg.doneCount / msg.totalCount) * 100));
-      } else if (msg.type === 'batch-done') {
-        resolve();
-      } else if (msg.type === 'error') {
-        reject(new Error(msg.error));
-      }
-    };
-    worker.postMessage({
-      type: 'generate-batch',
-      batchId,
-      items: uncached,
-      voice: state.selectedKokoroVoice,
-      speed: state.rate,
-      quality: state.kokoroQuality,
-    });
+  return runKokoroParallel(uncached, {
+    onModelProgress: (msg) => setDownloadProgress(
+      `首次下载 ${msg.dtype.toUpperCase()} 模型中（之后自动缓存）...`, msg.pct),
+    onModelReady: () => { state.kokoroModelReady = true; renderVoiceOptions(); },
+    onItem: (done, total) => setDownloadProgress(
+      `正在并行生成全文语音 (${done} / ${total} 句)...`, Math.round((done / total) * 100)),
   });
 }
-
 async function ensureAllAudioForDownload() {
   const missing = [];
   state.sentences.forEach((raw, i) => {
@@ -796,7 +804,7 @@ async function previewSelectedVoice() {
   }
 
   if (state.engine === 'kokoro') {
-    const worker = getOrCreateKokoroWorker();
+    const worker = getKokoroWorker(0);
     const batchId = ++state.batchId;
     el.previewVoiceBtn.textContent = 'AI 生成中...';
     el.batchProgressBox.classList.remove('hidden');
