@@ -3,6 +3,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
+import fsSync from 'node:fs';
+import os from 'node:os';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3456;
@@ -101,6 +106,80 @@ async function synthesizeEdgeTts({ text, voice, rate, pitch }) {
   throw lastErr || new Error('Empty audio buffer');
 }
 
+
+// ---- One-click self update from GitHub ----
+const REPO = 'loveanjian-dotcom/English-TTS-Reader';
+const VERSION_FILE = path.join(__dirname, '.voxflow-version');
+
+function currentVersion() {
+  try { return fsSync.readFileSync(VERSION_FILE, 'utf-8').trim() || null; } catch { return null; }
+}
+
+async function latestCommit() {
+  const res = await fetch(`https://api.github.com/repos/${REPO}/commits/main`, {
+    headers: { 'User-Agent': 'VoxFlow-Updater', Accept: 'application/vnd.github+json' },
+  });
+  if (!res.ok) throw new Error(`GitHub 查询失败 (${res.status})`);
+  const data = await res.json();
+  return { sha: data.sha, message: data.commit?.message?.split('\n')[0] || '' };
+}
+
+async function extractZip(zipPath, destDir) {
+  if (process.platform === 'win32') {
+    await execFileAsync('powershell', ['-NoProfile', '-Command',
+      `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${destDir}' -Force`]);
+  } else {
+    try { await execFileAsync('unzip', ['-o', '-q', zipPath, '-d', destDir]); }
+    catch { await execFileAsync('python3', ['-m', 'zipfile', '-e', zipPath, destDir]); }
+  }
+}
+
+function copyOver(srcDir, destDir) {
+  for (const entry of fsSync.readdirSync(srcDir, { withFileTypes: true })) {
+    if (['node_modules', '.git', '.voxflow-version'].includes(entry.name)) continue;
+    const src = path.join(srcDir, entry.name);
+    const dest = path.join(destDir, entry.name);
+    if (entry.isDirectory()) { fsSync.mkdirSync(dest, { recursive: true }); copyOver(src, dest); }
+    else fsSync.copyFileSync(src, dest);
+  }
+}
+
+async function selfUpdate() {
+  const latest = await latestCommit();
+  if (latest.sha === currentVersion()) return { updated: false, version: latest.sha, message: latest.message };
+
+  const zipRes = await fetch(`https://codeload.github.com/${REPO}/zip/refs/heads/main`);
+  if (!zipRes.ok) throw new Error(`下载更新失败 (${zipRes.status})`);
+  const tmp = fsSync.mkdtempSync(path.join(os.tmpdir(), 'voxflow-update-'));
+  const zipPath = path.join(tmp, 'update.zip');
+  fsSync.writeFileSync(zipPath, Buffer.from(await zipRes.arrayBuffer()));
+  const extractDir = path.join(tmp, 'extracted');
+  fsSync.mkdirSync(extractDir);
+  await extractZip(zipPath, extractDir);
+  const inner = fsSync.readdirSync(extractDir).map(n => path.join(extractDir, n))
+    .find(p => fsSync.statSync(p).isDirectory());
+  if (!inner) throw new Error('更新包内容异常');
+
+  const pkgBefore = (() => { try { return fsSync.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'); } catch { return ''; } })();
+  copyOver(inner, __dirname);
+  fsSync.writeFileSync(VERSION_FILE, latest.sha);
+  const pkgAfter = fsSync.readFileSync(path.join(__dirname, 'package.json'), 'utf-8');
+  if (pkgBefore !== pkgAfter) {
+    await execFileAsync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['install', '--omit=dev'], { cwd: __dirname });
+  }
+  fsSync.rmSync(tmp, { recursive: true, force: true });
+  return { updated: true, version: latest.sha, message: latest.message };
+}
+
+function restartServer() {
+  const child = spawn(process.execPath, ['-e',
+    `setTimeout(()=>{const {spawn}=require('child_process');` +
+    `spawn(process.execPath,['server.mjs'],{cwd:${JSON.stringify(__dirname)},detached:true,stdio:'ignore',env:process.env}).unref();},1200);`],
+    { detached: true, stdio: 'ignore' });
+  child.unref();
+  setTimeout(() => process.exit(0), 400);
+}
+
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -114,6 +193,20 @@ const server = http.createServer(async (req, res) => {
 
   try {
     const reqUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
+
+    if (req.method === 'GET' && reqUrl.pathname === '/api/version') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ version: currentVersion() }));
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/api/update') {
+      const result = await selfUpdate();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(result));
+      if (result.updated) restartServer();
+      return;
+    }
 
     // Neural TTS synthesis endpoint
     if (req.method === 'POST' && reqUrl.pathname === '/api/tts') {

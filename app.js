@@ -123,6 +123,7 @@ const el = {
   loopToggle: document.getElementById('loopToggle'),
   resetProsodyBtn: document.getElementById('resetProsodyBtn'),
   themeToggleBtn: document.getElementById('themeToggleBtn'),
+  updateBtn: document.getElementById('updateBtn'),
   themeIconSun: document.getElementById('themeIconSun'),
   themeIconMoon: document.getElementById('themeIconMoon'),
   editorPanel: document.querySelector('.editor-panel'),
@@ -1077,6 +1078,35 @@ function bindEvents() {
     saveSettings();
   });
 
+  if (el.updateBtn) el.updateBtn.addEventListener('click', async () => {
+    const btn = el.updateBtn;
+    btn.disabled = true;
+    btn.textContent = '⟳ 正在检查更新...';
+    try {
+      const res = await fetch('/api/update', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `更新失败 (${res.status})`);
+      if (!data.updated) {
+        btn.textContent = '✓ 已是最新版';
+        setTimeout(() => { btn.textContent = '⟳ 检查更新'; btn.disabled = false; }, 2500);
+        return;
+      }
+      btn.textContent = '✓ 更新完成，正在重启...';
+      // 等服务重启后自动刷新页面
+      const wait = async () => {
+        for (let i = 0; i < 30; i++) {
+          await new Promise(r => setTimeout(r, 1000));
+          try { const v = await fetch('/api/version', { cache: 'no-store' }); if (v.ok) break; } catch {}
+        }
+        location.reload();
+      };
+      wait();
+    } catch (err) {
+      btn.textContent = '⟳ 检查更新';
+      btn.disabled = false;
+      alert(`检查更新失败：${err.message}\n请确认网络能访问 GitHub 后重试。`);
+    }
+  });
   el.themeToggleBtn.addEventListener('click', () => { applyTheme(state.theme === 'dark' ? 'light' : 'dark'); saveSettings(); });
 
   document.addEventListener('keydown', e => {
