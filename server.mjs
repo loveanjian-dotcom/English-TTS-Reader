@@ -56,6 +56,16 @@ async function readJsonBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
 }
 
+// & < > 会破坏 Neural 的 SSML 结构，导致合成卡住/超时，先转成可读文本
+function sanitizeTtsText(text) {
+  return text
+    .replace(/\bQ&A\b/gi, 'Q and A')
+    .replace(/&/g, ' and ')
+    .replace(/[<>()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 async function synthesizeEdgeTtsOnce({ text, voice, rate, pitch }) {
   const tts = new MsEdgeTTS();
   await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3);
@@ -211,7 +221,7 @@ const server = http.createServer(async (req, res) => {
     // Neural TTS synthesis endpoint
     if (req.method === 'POST' && reqUrl.pathname === '/api/tts') {
       const body = await readJsonBody(req);
-      const text = String(body.text || '').trim();
+      const text = sanitizeTtsText(String(body.text || '').trim());
       const voice = String(body.voice || 'en-US-EmmaMultilingualNeural').trim();
       const rate = Number(body.rate) || 1.0;
       const pitch = Number(body.pitch) || 1.0;
